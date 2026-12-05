@@ -43,6 +43,7 @@ from functools import partial
 from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
+from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -115,7 +116,10 @@ NUMBER_PREFIX_RE = re.compile(r"^\s*\d+\s*[\.\)]\s*")
 MEDALS = ["🥇", "🥈", "🥉"]
 MEMBER_STATUSES = {"creator", "administrator", "member"}
 
-bot = Bot(BOT_TOKEN)
+# PythonAnywhere bepul akkauntida tashqi internetga faqat proksi orqali chiqiladi:
+# .env ga PROXY=http://proxy.server:3128 yozing. Boshqa serverlarda bo'sh qoldiring.
+PROXY = os.environ.get("PROXY", "").strip()
+bot = Bot(BOT_TOKEN, session=AiohttpSession(proxy=PROXY)) if PROXY else Bot(BOT_TOKEN)
 dp = Dispatcher()
 
 # Bir vaqtda faqat bitta guruh testi yuboriladi
