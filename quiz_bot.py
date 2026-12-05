@@ -5,6 +5,7 @@ Nimalar qila oladi:
   • Admin yuborgan .txt testni bazaga saqlaydi va xohlasa guruhga vaqtli quiz qilib tashlaydi.
   • Ruxsati bor foydalanuvchilar shaxsiy xabarda testlarni mustaqil yechadi.
   • Umumiy va haftalik reyting, shaxsiy natijalar, xatolar ustida ishlash.
+  • 1vs1 duel: havola orqali do'stni chaqirish yoki online raqib qidirish, alohida duel reytingi.
   • Dostup cheklangan: GROUP_ID dagi guruhlar a'zolari yoki admin tasdiqlagan odamlar kiradi.
 
 O'rnatish:
@@ -33,10 +34,12 @@ import logging
 import os
 import random
 import re
+import secrets
 import sqlite3
 import time
 from datetime import datetime
 from functools import partial
+from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandObject, CommandStart
@@ -64,18 +67,30 @@ ADMIN_ID = int(os.environ["ADMIN_ID"])
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz.db")
 
 # Guruhda har bir savol shuncha soniya ochiq turadi (Telegram: 5–600)
-QUESTION_SECONDS = 23
+QUESTION_SECONDS = 20
 # Guruhda test boshlanishidan oldin teskari sanoq (soniya)
-COUNTDOWN_SECONDS = 10
+COUNTDOWN_SECONDS = 5
 # Guruhda savol yopilgandan keyin keyingisigacha qo'shimcha pauza
-GAP_SECONDS = 3
+GAP_SECONDS = 2
 # Shaxsiy testda har bir savolga vaqt va javobdan keyingi pauza
-PRIVATE_SECONDS = 23
-PRIVATE_GAP = 3
+PRIVATE_SECONDS = 30
+PRIVATE_GAP = 2
 # Shaxsiy testda ketma-ket shuncha savol javobsiz qolsa, test to'xtatiladi
 PRIVATE_MAX_MISSED = 3
 # "Xatolarim" rejimida bir martada beriladigan savollar soni
 MISTAKES_BATCH = 20
+# Duel: savollar soni, har savolga vaqt, savollar orasidagi pauza
+DUEL_QUESTIONS = 10
+DUEL_SECONDS = 20
+DUEL_GAP = 2
+# Duel oldidan ikkala o'yinchi "Tayyorman" ni bosishi uchun vaqt va undan keyingi teskari sanoq
+DUEL_READY_SECONDS = 30
+DUEL_COUNTDOWN = 5
+# Online raqib shuncha soniya qidiriladi
+DUEL_SEARCH_SECONDS = 120
+# Duel reytingi (Elo): boshlang'ich ball va bitta duelda o'zgarish kuchi
+ELO_START = 1000
+ELO_K = 32
 # Ro'yxatlar
 TESTS_PER_PAGE = 8
 RATING_TOP = 20
@@ -103,6 +118,14 @@ sending = asyncio.Lock()
 active_polls: dict[str, dict] = {}
 # Shaxsiy test yechayotganlar: {user_id: {"stop", "event", "poll_id", "task"}}
 sessions: dict[int, dict] = {}
+# Duel havolalari: {kod: {"host": user_id, "test_id": 0 yoki test ID, "topic": mavzu nomi}}
+invites: dict[str, dict] = {}
+# Online raqib kutayotgan odam (bir vaqtda bitta): user_id va vaqt tugashini kutuvchi vazifa
+queue: dict = {"user_id": None, "task": None}
+# Fon vazifalari (o'chib ketmasligi uchun havolasi saqlanadi)
+background: set = set()
+# Bot username (ishga tushganda to'ldiriladi) — duel havolasi uchun
+bot_info: dict = {"username": ""}
 # Guruh nomlari (ishga tushganda to'ldiriladi): {group_id: title}
 group_titles: dict[int, str] = {}
 # Bot admin bo'lgan guruhlar (ishga tushganda to'ldiriladi) — faqat shularning a'zolari botga avtomatik kiradi
@@ -173,11 +196,32 @@ CREATE TABLE IF NOT EXISTS results (
     total INTEGER NOT NULL,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS duels (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    a_id INTEGER NOT NULL,
+    b_id INTEGER NOT NULL,
+    a_score INTEGER NOT NULL,
+    b_score INTEGER NOT NULL,
+    winner_id INTEGER,                    -- durang bo'lsa NULL
+    at INTEGER NOT NULL
+);
 """
 
 db = sqlite3.connect(DB_PATH)
 db.row_factory = sqlite3.Row
 db.executescript(SCHEMA)
+
+# Eski bazaga duel ustunlarini qo'shamiz (yangi bazada ham shu yerda yaratiladi)
+_user_columns = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
+for _name, _ddl in (
+    ("duel_rating", f"REAL NOT NULL DEFAULT {ELO_START}"),
+    ("duel_wins", "INTEGER NOT NULL DEFAULT 0"),
+    ("duel_losses", "INTEGER NOT NULL DEFAULT 0"),
+    ("duel_draws", "INTEGER NOT NULL DEFAULT 0"),
+):
+    if _name not in _user_columns:
+        db.execute(f"ALTER TABLE users ADD COLUMN {_name} {_ddl}")
+db.commit()
 
 
 def upsert_user(user: User):
@@ -271,6 +315,48 @@ def mistakes(user_id: int) -> list:
     return [question_from_row(r) for r in rows]
 
 
+def duel_questions(test_id: int) -> list:
+    """Duel uchun tasodifiy savollar: test_id = 0 bo'lsa barcha faol testlardan aralash."""
+    if test_id:
+        rows = db.execute(
+            "SELECT * FROM questions WHERE test_id = ? ORDER BY RANDOM() LIMIT ?", (test_id, DUEL_QUESTIONS)
+        ).fetchall()
+    else:
+        rows = db.execute(
+            "SELECT q.* FROM questions q JOIN tests t ON t.id = q.test_id AND t.active = 1 "
+            "ORDER BY RANDOM() LIMIT ?",
+            (DUEL_QUESTIONS,),
+        ).fetchall()
+    return [question_from_row(r) for r in rows]
+
+
+def duel_profile(user_id: int):
+    return db.execute(
+        "SELECT name, duel_rating, duel_wins, duel_losses, duel_draws FROM users WHERE id = ?", (user_id,)
+    ).fetchone()
+
+
+def finish_duel(a: int, b: int, a_score: int, b_score: int, winner) -> dict:
+    """Duel natijasini yozadi va Elo reytingini yangilaydi. {user_id: (eski, yangi)} qaytaradi."""
+    ra, rb = duel_profile(a)["duel_rating"], duel_profile(b)["duel_rating"]
+    expected_a = 1 / (1 + 10 ** ((rb - ra) / 400))
+    actual_a = 0.5 if winner is None else float(winner == a)
+    new_a = ra + ELO_K * (actual_a - expected_a)
+    new_b = rb + ELO_K * ((1 - actual_a) - (1 - expected_a))
+    column = {a: "duel_draws", b: "duel_draws"}
+    if winner is not None:
+        loser = b if winner == a else a
+        column = {winner: "duel_wins", loser: "duel_losses"}
+    with db:
+        for uid, new in ((a, new_a), (b, new_b)):
+            db.execute(f"UPDATE users SET duel_rating = ?, {column[uid]} = {column[uid]} + 1 WHERE id = ?", (new, uid))
+        db.execute(
+            "INSERT INTO duels (a_id, b_id, a_score, b_score, winner_id, at) VALUES (?, ?, ?, ?, ?, ?)",
+            (a, b, a_score, b_score, winner, int(time.time())),
+        )
+    return {a: (ra, new_a), b: (rb, new_b)}
+
+
 def rating_rows(since: int) -> list:
     """Reyting: har bir savolga faqat birinchi urinish hisoblanadi."""
     return db.execute(
@@ -295,6 +381,7 @@ def kb(rows: list) -> InlineKeyboardMarkup:
 MENU_TEXT = "Bo'limni tanlang:"
 MENU = kb([
     [("📚 Testlar", "tl:0")],
+    [("⚔️ Duel", "d")],
     [("🔁 Xatolarim", "err")],
     [("🏆 Reyting", "r:a"), ("📊 Natijalarim", "me")],
 ])
@@ -449,6 +536,69 @@ def stats_text(user_id: int) -> str:
     if last:
         lines.append("\nOxirgi testlar:")
         lines += [f"• {datetime.fromtimestamp(r['at']):%d.%m} {r['title']} — {r['correct']}/{r['total']}" for r in last]
+    return "\n".join(lines)
+
+
+def duel_menu(user_id: int) -> tuple[str, InlineKeyboardMarkup]:
+    p = duel_profile(user_id)
+    text = (
+        "⚔️ Duel — 1vs1\n\n"
+        f"{DUEL_QUESTIONS} ta savol, har biriga {DUEL_SECONDS} soniya. Ikkalangizga bir xil savol keladi.\n"
+        "Duel ikkalangiz «Tayyorman» ni bosgandan keyingina boshlanadi.\n"
+        "Ko'p to'g'ri topgan yutadi, teng bo'lsa tezroq javob bergan.\n\n"
+        f"Reytingingiz: {round(p['duel_rating'])}\n"
+        f"G'alaba {p['duel_wins']} · Mag'lubiyat {p['duel_losses']} · Durang {p['duel_draws']}"
+    )
+    markup = kb([
+        [("🔗 Do'stni chaqirish", "dt:0")],
+        [("🔎 Raqib qidirish", "ds")],
+        [("🏆 Duel reytingi", "dr")],
+        BACK_TO_MENU,
+    ])
+    return text, markup
+
+
+def duel_topics_keyboard(page: int) -> InlineKeyboardMarkup:
+    """Do'stni chaqirishda mavzu tanlash: aralash yoki bitta test."""
+    tests = list_tests()
+    pages = max(1, (len(tests) + TESTS_PER_PAGE - 1) // TESTS_PER_PAGE)
+    page = min(max(page, 0), pages - 1)
+    rows = [[("🎲 Aralash (barcha testlardan)", "dn:0")]]
+    rows += [[(t["title"], f"dn:{t['id']}")] for t in tests[page * TESTS_PER_PAGE:(page + 1) * TESTS_PER_PAGE]]
+    nav = []
+    if page > 0:
+        nav.append(("◀️", f"dt:{page - 1}"))
+    if page < pages - 1:
+        nav.append(("▶️", f"dt:{page + 1}"))
+    if nav:
+        rows.append(nav)
+    rows.append([("⬅️ Duel", "d")])
+    return kb(rows)
+
+
+def duel_rating_text(me_id: int) -> str:
+    rows = db.execute(
+        "SELECT id, name, duel_rating, duel_wins, duel_losses, duel_draws FROM users "
+        "WHERE duel_wins + duel_losses + duel_draws > 0 ORDER BY duel_rating DESC, duel_wins DESC, name"
+    ).fetchall()
+    lines = ["🏆 Duel reytingi (1vs1)\n"]
+    if not rows:
+        return lines[0] + "Hozircha duel o'tkazilmagan."
+    mine = None
+    for i, r in enumerate(rows, start=1):
+        if r["id"] == me_id:
+            mine = (i, round(r["duel_rating"]))
+        if i <= RATING_TOP:
+            mark = MEDALS[i - 1] if i <= 3 else f"{i}."
+            lines.append(
+                f"{mark} {r['name']} — {round(r['duel_rating'])} "
+                f"({r['duel_wins']}-{r['duel_losses']}-{r['duel_draws']})"
+            )
+    lines.append("\nQavs ichida: g'alaba-mag'lubiyat-durang")
+    if mine:
+        lines.append(f"📍 Sizning o'rningiz: {mine[0]} ({mine[1]} ball)")
+    else:
+        lines.append("📍 Siz hali duel o'tkazmagansiz.")
     return "\n".join(lines)
 
 
@@ -694,11 +844,225 @@ def private_done(user_id: int, task: asyncio.Task):
 
 
 def start_private(user_id: int, title: str, questions: list):
+    leave_queue(user_id)
     session = {"stop": False, "event": None, "poll_id": None}
     sessions[user_id] = session
     task = asyncio.create_task(run_private(user_id, title, questions))
     session["task"] = task
     task.add_done_callback(partial(private_done, user_id))
+
+
+# ───────────────────────── Duel ─────────────────────────
+
+
+def background_done(task: asyncio.Task):
+    """Fon vazifasi tugaganda havolasini o'chiradi, xato bo'lsa to'liq logga yozadi."""
+    background.discard(task)
+    if not task.cancelled() and task.exception() is not None:
+        logging.error("Fon vazifasida xato", exc_info=task.exception())
+
+
+def spawn(coro) -> asyncio.Task:
+    task = asyncio.create_task(coro)
+    background.add(task)
+    task.add_done_callback(background_done)
+    return task
+
+
+def leave_queue(user_id: int):
+    """Odam raqib qidirayotgan bo'lsa, navbatdan chiqaradi."""
+    if queue["user_id"] == user_id:
+        queue["task"].cancel()
+        queue["user_id"], queue["task"] = None, None
+
+
+def drop_invites(user_id: int):
+    """Odamning eski duel havolalarini bekor qiladi."""
+    for code in [c for c, inv in invites.items() if inv["host"] == user_id]:
+        del invites[code]
+
+
+async def search_timeout(user_id: int):
+    await asyncio.sleep(DUEL_SEARCH_SECONDS)
+    if queue["user_id"] == user_id:
+        queue["user_id"], queue["task"] = None, None
+        await bot.send_message(
+            user_id,
+            "🔎 Hozir online raqib topilmadi. Keyinroq urinib ko'ring yoki do'stingizni havola orqali chaqiring.",
+            reply_markup=MENU,
+        )
+
+
+async def run_duel(a: int, b: int, topic: str, questions: list):
+    """Ikki o'yinchiga bir xil savollarni bir vaqtda beradi; ikkalasi javob bergach keyingisiga o'tadi."""
+    players = (a, b)
+    names = {uid: duel_profile(uid)["name"] for uid in players}
+    total = len(questions)
+    intro = (
+        f"⚔️ Duel!\n\n{names[a]} 🆚 {names[b]}\n"
+        f"Mavzu: {topic}\n{total} ta savol, har biriga {DUEL_SECONDS} soniya.\nTaslim bo'lish: /stop"
+    )
+
+    # 1-bosqich: ikkalasi ham "Tayyorman" ni bosmaguncha duel boshlanmaydi
+    ready = {"left": len(players), "event": asyncio.Event()}
+    cards = {}
+    for uid in players:
+        sessions[uid]["ready"], sessions[uid]["event"] = ready, ready["event"]
+        cards[uid] = await bot.send_message(
+            uid,
+            f"{intro}\n\n👉 «Tayyorman» ni bosing ({DUEL_READY_SECONDS} soniya ichida). "
+            f"Ikkalangiz bosgach, {DUEL_COUNTDOWN} soniyadan keyin boshlanadi.",
+            reply_markup=kb([[("✅ Tayyorman", "dy")]]),
+        )
+    waiter = asyncio.create_task(ready["event"].wait())
+    await asyncio.wait({waiter}, timeout=DUEL_READY_SECONDS)
+    waiter.cancel()
+    for uid in players:
+        sessions[uid]["ready"], sessions[uid]["event"] = None, None
+
+    absent = [uid for uid in players if sessions[uid]["stop"] or not sessions[uid]["is_ready"]]
+    if absent:
+        who = " va ".join(names[uid] for uid in absent)
+        for uid in players:
+            await cards[uid].edit_text(f"{intro}\n\n❌ Bekor qilindi.")
+            await bot.send_message(
+                uid, f"⚠️ Duel bekor qilindi: {who} tayyor bo'lmadi. Reyting o'zgarmadi.", reply_markup=MENU
+            )
+        return
+
+    # 2-bosqich: ikkalasiga ko'rinadigan teskari sanoq
+    for left in range(DUEL_COUNTDOWN, 0, -1):
+        for uid in players:
+            await cards[uid].edit_text(f"{intro}\n\n✅ Ikkalangiz tayyor.\n⏳ Boshlanishiga: {left}")
+        await asyncio.sleep(1)
+    for uid in players:
+        await cards[uid].edit_text(f"{intro}\n\n🚀 Boshladik!")
+
+    right = {a: 0, b: 0}
+    spent = {a: 0.0, b: 0.0}   # to'g'ri javoblarga ketgan jami vaqt
+    quitter = None
+
+    for n, q in enumerate(questions, start=1):
+        options, correct = shuffled_options(q)
+        event = asyncio.Event()
+        state = {"left": len(players), "event": event}
+        infos = {}
+        for uid in players:
+            sent = await bot.send_poll(
+                chat_id=uid,
+                question=numbered(q["question"], n, total),
+                options=options,
+                type="quiz",
+                correct_option_id=correct,
+                explanation=q["explanation"],
+                is_anonymous=False,
+                open_period=DUEL_SECONDS,
+            )
+            infos[uid] = {
+                "kind": "duel", "user_id": uid, "chosen": None, "at": None,
+                "sent": time.monotonic(), "state": state, "poll_id": sent.poll.id,
+            }
+            active_polls[sent.poll.id] = infos[uid]
+            sessions[uid]["event"], sessions[uid]["poll_id"] = event, sent.poll.id
+
+        # Ikkalasining javobi, /stop yoki vaqt tugashini kutamiz
+        waiter = asyncio.create_task(event.wait())
+        await asyncio.wait({waiter}, timeout=DUEL_SECONDS + 1)
+        waiter.cancel()
+        for uid in players:
+            del active_polls[infos[uid]["poll_id"]]
+            sessions[uid]["event"], sessions[uid]["poll_id"] = None, None
+
+        stopped = [uid for uid in players if sessions[uid]["stop"]]
+        if stopped:
+            quitter = stopped[0]
+            break
+
+        for uid in players:
+            info = infos[uid]
+            ok = info["chosen"] == correct
+            record_answer(uid, q["id"], ok)
+            if ok:
+                right[uid] += 1
+                spent[uid] += info["at"] - info["sent"]
+        await asyncio.sleep(DUEL_GAP)
+
+    if quitter is not None:
+        winner = b if quitter == a else a
+        reason = f"{names[quitter]} taslim bo'ldi."
+    elif right[a] != right[b]:
+        winner = a if right[a] > right[b] else b
+        reason = ""
+    elif right[a] > 0 and spent[a] != spent[b]:
+        winner = a if spent[a] < spent[b] else b
+        reason = "Ball teng, tezroq javob bergan yutdi."
+    else:
+        winner = None
+        reason = ""
+
+    change = finish_duel(a, b, right[a], right[b], winner)
+    head = f"⚔️ Duel tugadi\n\n{names[a]}  {right[a]} : {right[b]}  {names[b]}\n"
+    head += f"🏆 G'olib: {names[winner]}\n" if winner is not None else "🤝 Durang\n"
+    if reason:
+        head += reason + "\n"
+    for uid in players:
+        old, new = change[uid]
+        await bot.send_message(
+            uid,
+            f"{head}\nDuel reytingingiz: {round(old)} → {round(new)} ({round(new) - round(old):+d})",
+            reply_markup=MENU,
+        )
+
+
+async def duel_failed(user_id: int):
+    await bot.send_message(user_id, "⚠️ Duel texnik sabab bilan to'xtadi, reyting o'zgarmadi.", reply_markup=MENU)
+
+
+def duel_done(players: tuple, task: asyncio.Task):
+    """Duel tugaganda ikkala o'yinchining holatini tozalaydi; xato bo'lsa logga yozib, ikkalasiga xabar beradi."""
+    for uid in players:
+        session = sessions.pop(uid)
+        if session["poll_id"] is not None:
+            active_polls.pop(session["poll_id"], None)
+    if not task.cancelled() and task.exception() is not None:
+        logging.error("Duelda xato (o'yinchilar: %s, operatsiya: run_duel)", players, exc_info=task.exception())
+        for uid in players:
+            spawn(duel_failed(uid))
+
+
+def start_duel(a: int, b: int, topic: str, questions: list):
+    for uid in (a, b):
+        leave_queue(uid)
+        drop_invites(uid)
+        sessions[uid] = {"stop": False, "event": None, "poll_id": None, "ready": None, "is_ready": False}
+    task = asyncio.create_task(run_duel(a, b, topic, questions))
+    for uid in (a, b):
+        sessions[uid]["task"] = task
+    task.add_done_callback(partial(duel_done, (a, b)))
+
+
+async def join_duel(message: Message, code: str):
+    """Duel havolasini bosgan odamni chaqirgan odam bilan duelga qo'shadi."""
+    guest = message.from_user.id
+    invite = invites.get(code)
+    if invite is None:
+        await message.answer("Bu duel havolasi eskirgan yoki bekor qilingan.", reply_markup=MENU)
+        return
+    host = invite["host"]
+    if host == guest:
+        await message.answer("Bu o'zingizning havolangiz. Uni do'stingizga yuboring.")
+        return
+    if guest in sessions:
+        await message.answer("Avval joriy testni tugating yoki /stop yuboring, keyin havolani qayta bosing.")
+        return
+    if host in sessions:
+        await message.answer("Raqibingiz hozir boshqa test yechmoqda. Birozdan keyin havolani qayta bosing.")
+        return
+    questions = duel_questions(invite["test_id"])
+    if not questions:
+        await message.answer("Bu mavzuda savollar topilmadi.", reply_markup=MENU)
+        return
+    start_duel(host, guest, invite["topic"], questions)
 
 
 # ───────────────────────── Admin: testlar va ruxsatlar ─────────────────────────
@@ -827,8 +1191,12 @@ async def cb_decide_request(callback: CallbackQuery):
 
 
 @dp.message(CommandStart(), PRIVATE)
-async def cmd_start(message: Message):
+async def cmd_start(message: Message, command: CommandObject):
     if not await gate(message.from_user, message.answer):
+        return
+    # Duel havolasi: t.me/bot?start=duel_KOD
+    if command.args and command.args.startswith("duel_"):
+        await join_duel(message, command.args.removeprefix("duel_"))
         return
     if message.from_user.id == ADMIN_ID:
         await message.answer(ADMIN_HELP)
@@ -955,6 +1323,137 @@ async def cb_go(callback: CallbackQuery):
     start_private(user_id, test["title"], questions)
 
 
+@dp.callback_query(F.data == "d")
+async def cb_duel(callback: CallbackQuery):
+    if not await callback_gate(callback):
+        return
+    await callback.answer()
+    text, markup = duel_menu(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data.regexp(r"^dt:\d+$"))
+async def cb_duel_topics(callback: CallbackQuery):
+    if not await callback_gate(callback):
+        return
+    await callback.answer()
+    page = int(callback.data.split(":")[1])
+    await callback.message.edit_text("🔗 Duel mavzusini tanlang:", reply_markup=duel_topics_keyboard(page))
+
+
+@dp.callback_query(F.data.regexp(r"^dn:\d+$"))
+async def cb_duel_invite(callback: CallbackQuery):
+    if not await callback_gate(callback):
+        return
+    user_id = callback.from_user.id
+    test_id = int(callback.data.split(":")[1])
+    topic = "Aralash"
+    if test_id:
+        test = get_test(test_id)
+        if test is None:
+            await callback.answer("Bu test o'chirilgan.", show_alert=True)
+            return
+        topic = test["title"]
+    elif not list_tests():
+        await callback.answer("Hozircha testlar yo'q.", show_alert=True)
+        return
+
+    drop_invites(user_id)
+    code = secrets.token_urlsafe(6)
+    invites[code] = {"host": user_id, "test_id": test_id, "topic": topic}
+    link = f"https://t.me/{bot_info['username']}?start=duel_{code}"
+    share = f"https://t.me/share/url?url={quote(link, safe='')}&text={quote('Men bilan duelga chiq! ⚔️')}"
+    await callback.answer()
+    await callback.message.edit_text(
+        f"🔗 Duel havolasi tayyor\n\nMavzu: {topic}\n{link}\n\n"
+        "Havolani do'stingizga yuboring. U bosishi bilan duel boshlanadi.\n"
+        "Havola bir martalik; botdan foydalanishga ruxsati bor odamgina qo'shila oladi.",
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="📤 Do'stga yuborish", url=share)],
+            [InlineKeyboardButton(text="❌ Bekor qilish", callback_data=f"dx:{code}")],
+        ]),
+    )
+
+
+@dp.callback_query(F.data.regexp(r"^dx:[\w-]+$"))
+async def cb_duel_cancel_invite(callback: CallbackQuery):
+    code = callback.data.split(":", 1)[1]
+    if code in invites and invites[code]["host"] == callback.from_user.id:
+        del invites[code]
+    await callback.answer("Bekor qilindi")
+    text, markup = duel_menu(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data == "ds")
+async def cb_duel_search(callback: CallbackQuery):
+    if not await callback_gate(callback):
+        return
+    user_id = callback.from_user.id
+    if user_id in sessions:
+        await callback.answer("Avval joriy testni tugating yoki /stop yuboring.", show_alert=True)
+        return
+    if queue["user_id"] == user_id:
+        await callback.answer("Raqib allaqachon qidirilmoqda.", show_alert=True)
+        return
+    if not list_tests():
+        await callback.answer("Hozircha testlar yo'q.", show_alert=True)
+        return
+    await callback.answer()
+
+    if queue["user_id"] is None:
+        queue["user_id"], queue["task"] = user_id, spawn(search_timeout(user_id))
+        await callback.message.edit_text(
+            f"🔎 Raqib qidirilmoqda… ({DUEL_SEARCH_SECONDS} soniyagacha)\n"
+            "Kimdir «Raqib qidirish» ni bosishi bilan duel boshlanadi.",
+            reply_markup=kb([[("❌ Bekor qilish", "dc")]]),
+        )
+        return
+
+    opponent = queue["user_id"]
+    await callback.message.edit_text("✅ Raqib topildi!")
+    start_duel(opponent, user_id, "Aralash", duel_questions(0))
+
+
+@dp.callback_query(F.data == "dc")
+async def cb_duel_cancel_search(callback: CallbackQuery):
+    leave_queue(callback.from_user.id)
+    await callback.answer("Qidiruv bekor qilindi")
+    text, markup = duel_menu(callback.from_user.id)
+    await callback.message.edit_text(text, reply_markup=markup)
+
+
+@dp.callback_query(F.data == "dy")
+async def cb_duel_ready(callback: CallbackQuery):
+    session = sessions.get(callback.from_user.id)
+    if session is None or session.get("ready") is None:
+        await callback.answer("Bu duel allaqachon boshlangan yoki bekor qilingan.", show_alert=True)
+        return
+    if session["is_ready"]:
+        await callback.answer("Siz tayyorsiz, raqib kutilmoqda.")
+        return
+    ready = session["ready"]
+    session["is_ready"] = True
+    ready["left"] -= 1
+    await callback.answer("Tayyor!")
+    if ready["left"] == 0:
+        # Ikkalasi ham tayyor — xabarni run_duel dagi teskari sanoq yangilaydi
+        ready["event"].set()
+        return
+    await callback.message.edit_text(
+        callback.message.text.split("\n\n👉")[0] + "\n\n✅ Siz tayyorsiz. Raqib kutilmoqda…"
+    )
+
+
+@dp.callback_query(F.data == "dr")
+async def cb_duel_rating(callback: CallbackQuery):
+    if not await callback_gate(callback):
+        return
+    await callback.answer()
+    text = duel_rating_text(callback.from_user.id)
+    await callback.message.edit_text(split_message(text)[0], reply_markup=kb([[("⬅️ Duel", "d")]]))
+
+
 @dp.callback_query(F.data == "err")
 async def cb_mistakes(callback: CallbackQuery):
     if not await callback_gate(callback):
@@ -1009,6 +1508,14 @@ async def on_answer(answer: PollAnswer):
         return
     user = answer.user
 
+    if info["kind"] == "duel":
+        if user.id == info["user_id"] and info["chosen"] is None:
+            info["chosen"], info["at"] = answer.option_ids[0], time.monotonic()
+            info["state"]["left"] -= 1
+            if info["state"]["left"] == 0:
+                info["state"]["event"].set()
+        return
+
     if info["kind"] == "private":
         # Natija run_private ichida yoziladi; bu yerda faqat tanlov saqlanib, kutish to'xtatiladi
         if user.id == info["user_id"] and info["chosen"] is None:
@@ -1028,6 +1535,7 @@ async def on_answer(answer: PollAnswer):
 async def main():
     logging.basicConfig(level=logging.INFO)
     me = await bot.me()
+    bot_info["username"] = me.username
     # Ishga tushishda har bir guruhni tekshiramiz: bot guruhda bo'lmasa, shu yerda aniq xato chiqadi
     for gid in GROUP_IDS:
         chat = await bot.get_chat(gid)
