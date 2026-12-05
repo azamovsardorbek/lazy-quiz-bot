@@ -1542,6 +1542,22 @@ async def on_answer(answer: PollAnswer):
     record_answer(user.id, info["question_id"], ok)
 
 
+async def start_health_server():
+    """Render/Koyeb/Railway kabi hostinglar ilovadan HTTP port kutadi.
+    PORT o'rnatilgan bo'lsa, "/" ga "ok" qaytaradigan kichik server ochiladi (bot polling bilan ishlayveradi)."""
+    port = os.environ.get("PORT")
+    if not port:
+        return
+    from aiohttp import web
+
+    app = web.Application()
+    app.router.add_get("/", lambda request: web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", int(port)).start()
+    logging.info("Health server: 0.0.0.0:%s", port)
+
+
 async def main():
     logging.basicConfig(level=logging.INFO)
     me = await bot.me()
@@ -1561,6 +1577,7 @@ async def main():
                 chat.title, gid, member.status,
             )
     logging.info("Baza: %s, faol testlar: %s", DB_PATH, len(list_tests()))
+    await start_health_server()
     # poll_answer yangilanishlari reyting uchun kerak — aniq so'raymiz
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 

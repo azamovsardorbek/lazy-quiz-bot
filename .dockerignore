@@ -1,0 +1,4 @@
+.env
+.git
+quiz.db
+__pycache__/
