@@ -9,11 +9,12 @@ Nimalar qila oladi:
   • Dostup cheklangan: GROUP_ID dagi guruhlar a'zolari yoki admin tasdiqlagan odamlar kiradi.
 
 O'rnatish:
-    pip install aiogram==3.*
-Ishga tushirish (Windows, start.bat ichida):
-    set BOT_TOKEN=123456:ABC...
-    set GROUP_ID=-1001111111111,-1002222222222   <- bir nechta guruh vergul bilan
-    set ADMIN_ID=123456789
+    pip install -r requirements.txt
+Sozlash: .env.example ni .env deb nusxalang va to'ldiring:
+    BOT_TOKEN=123456:ABC...
+    GROUP_ID=-1001111111111,-1002222222222   <- bir nechta guruh vergul bilan
+    ADMIN_ID=123456789
+Ishga tushirish:
     python quiz_bot.py
 
 Baza: quiz_bot.py yonida quiz.db fayli o'zi yaratiladi (DB_PATH bilan boshqa joy ko'rsatish mumkin).
@@ -52,6 +53,11 @@ from aiogram.types import (
     PollAnswer,
     User,
 )
+from dotenv import load_dotenv
+
+# quiz_bot.py yonidagi .env faylidan BOT_TOKEN, ADMIN_ID va boshqalarni o'qiydi.
+# Tizimda allaqachon o'rnatilgan o'zgaruvchilar (masalan start.bat dagi) ustun turadi.
+load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 # Kodga yozilgan guruhlar — start.bat dagi GROUP_ID ga qo'shimcha ravishda ishlatiladi
