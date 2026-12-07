@@ -5,19 +5,19 @@ Nimalar qila oladi:
   • Admin yuborgan .txt testni bazaga saqlaydi va xohlasa guruhga vaqtli quiz qilib tashlaydi.
   • Ruxsati bor foydalanuvchilar shaxsiy xabarda testlarni mustaqil yechadi.
   • Umumiy va haftalik reyting, shaxsiy natijalar, xatolar ustida ishlash.
+  • Shaxsiy test va dueldagi har bir savol ostida "Savolda xato bor" tugmasi — shikoyat adminga keladi.
   • 1vs1 duel: havola orqali do'stni chaqirish yoki online raqib qidirish, alohida duel reytingi.
   • Dostup cheklangan: GROUP_ID dagi guruhlar a'zolari yoki admin tasdiqlagan odamlar kiradi.
 
 O'rnatish:
-    pip install -r requirements.txt
-Sozlash: .env.example ni .env deb nusxalang va to'ldiring:
-    BOT_TOKEN=123456:ABC...
-    GROUP_ID=-1001111111111,-1002222222222   <- bir nechta guruh vergul bilan
-    ADMIN_ID=123456789
-Ishga tushirish:
+    pip install aiogram==3.*
+Ishga tushirish (Windows, start.bat ichida):
+    set BOT_TOKEN=123456:ABC...
+    set GROUP_ID=-1001111111111,-1002222222222   <- bir nechta guruh vergul bilan
+    set ADMIN_ID=123456789
     python quiz_bot.py
 
-Baza: quiz_bot.py yonida quiz.db fayli o'zi yaratiladi (DB_PATH bilan boshqa joy ko'rsatish mumkin).
+Baza: DATABASE_URL berilsa PostgreSQL (Neon/Supabase) ishlatiladi, aks holda lokal quiz.db (SQLite).
 
 Test formati (savollar orasida bitta bo'sh qator, to'g'ri javob oldida *):
 
@@ -37,13 +37,15 @@ import random
 import re
 import secrets
 import sqlite3
+import tempfile
+import threading
 import time
 from datetime import datetime
 from functools import partial
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
-from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
     CallbackQuery,
@@ -54,11 +56,6 @@ from aiogram.types import (
     PollAnswer,
     User,
 )
-from dotenv import load_dotenv
-
-# quiz_bot.py yonidagi .env faylidan BOT_TOKEN, ADMIN_ID va boshqalarni o'qiydi.
-# Tizimda allaqachon o'rnatilgan o'zgaruvchilar (masalan start.bat dagi) ustun turadi.
-load_dotenv(os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env"))
 
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 # Kodga yozilgan guruhlar — start.bat dagi GROUP_ID ga qo'shimcha ravishda ishlatiladi
@@ -72,15 +69,16 @@ _env_ids = [int(x) for x in os.environ.get("GROUP_ID", "").split(",") if x.strip
 GROUP_IDS = list(dict.fromkeys(_env_ids + EXTRA_GROUP_IDS))
 ADMIN_ID = int(os.environ["ADMIN_ID"])
 DB_PATH = os.environ.get("DB_PATH") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "quiz.db")
+DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 
 # Guruhda har bir savol shuncha soniya ochiq turadi (Telegram: 5–600)
-QUESTION_SECONDS = 20
+QUESTION_SECONDS = 23
 # Guruhda test boshlanishidan oldin teskari sanoq (soniya)
-COUNTDOWN_SECONDS = 5
+COUNTDOWN_SECONDS = 10
 # Guruhda savol yopilgandan keyin keyingisigacha qo'shimcha pauza
 GAP_SECONDS = 2
 # Shaxsiy testda har bir savolga vaqt va javobdan keyingi pauza
-PRIVATE_SECONDS = 30
+PRIVATE_SECONDS = 25
 PRIVATE_GAP = 2
 # Shaxsiy testda ketma-ket shuncha savol javobsiz qolsa, test to'xtatiladi
 PRIVATE_MAX_MISSED = 3
@@ -116,10 +114,7 @@ NUMBER_PREFIX_RE = re.compile(r"^\s*\d+\s*[\.\)]\s*")
 MEDALS = ["🥇", "🥈", "🥉"]
 MEMBER_STATUSES = {"creator", "administrator", "member"}
 
-# PythonAnywhere bepul akkauntida tashqi internetga faqat proksi orqali chiqiladi:
-# .env ga PROXY=http://proxy.server:3128 yozing. Boshqa serverlarda bo'sh qoldiring.
-PROXY = os.environ.get("PROXY", "").strip()
-bot = Bot(BOT_TOKEN, session=AiohttpSession(proxy=PROXY)) if PROXY else Bot(BOT_TOKEN)
+bot = Bot(BOT_TOKEN)
 dp = Dispatcher()
 
 # Bir vaqtda faqat bitta guruh testi yuboriladi
@@ -168,13 +163,17 @@ ADMIN_HELP = (
 
 # ───────────────────────── Baza ─────────────────────────
 
-SCHEMA = """
+SCHEMA_SQLITE = f"""
 CREATE TABLE IF NOT EXISTS users (
     id INTEGER PRIMARY KEY,
     name TEXT NOT NULL,
     username TEXT,
-    status TEXT NOT NULL DEFAULT 'new',   -- new | pending | allowed | denied
-    joined INTEGER NOT NULL
+    status TEXT NOT NULL DEFAULT 'new',
+    joined INTEGER NOT NULL,
+    duel_rating REAL NOT NULL DEFAULT {ELO_START},
+    duel_wins INTEGER NOT NULL DEFAULT 0,
+    duel_losses INTEGER NOT NULL DEFAULT 0,
+    duel_draws INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE IF NOT EXISTS tests (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -186,7 +185,7 @@ CREATE TABLE IF NOT EXISTS questions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     test_id INTEGER NOT NULL,
     question TEXT NOT NULL,
-    options TEXT NOT NULL,                -- JSON ro'yxat
+    options TEXT NOT NULL,
     correct INTEGER NOT NULL,
     explanation TEXT
 );
@@ -206,32 +205,167 @@ CREATE TABLE IF NOT EXISTS results (
     total INTEGER NOT NULL,
     at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS reports (
+    user_id INTEGER NOT NULL,
+    question_id INTEGER NOT NULL,
+    at INTEGER NOT NULL,
+    PRIMARY KEY (user_id, question_id)
+);
 CREATE TABLE IF NOT EXISTS duels (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     a_id INTEGER NOT NULL,
     b_id INTEGER NOT NULL,
     a_score INTEGER NOT NULL,
     b_score INTEGER NOT NULL,
-    winner_id INTEGER,                    -- durang bo'lsa NULL
+    winner_id INTEGER,
     at INTEGER NOT NULL
 );
 """
 
-db = sqlite3.connect(DB_PATH)
-db.row_factory = sqlite3.Row
-db.executescript(SCHEMA)
+SCHEMA_PG = f"""
+CREATE TABLE IF NOT EXISTS users (
+    id BIGINT PRIMARY KEY,
+    name TEXT NOT NULL,
+    username TEXT,
+    status TEXT NOT NULL DEFAULT 'new',
+    joined BIGINT NOT NULL,
+    duel_rating DOUBLE PRECISION NOT NULL DEFAULT {ELO_START},
+    duel_wins INTEGER NOT NULL DEFAULT 0,
+    duel_losses INTEGER NOT NULL DEFAULT 0,
+    duel_draws INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS tests (
+    id SERIAL PRIMARY KEY,
+    title TEXT NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1,
+    created BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS questions (
+    id SERIAL PRIMARY KEY,
+    test_id INTEGER NOT NULL,
+    question TEXT NOT NULL,
+    options TEXT NOT NULL,
+    correct INTEGER NOT NULL,
+    explanation TEXT
+);
+CREATE TABLE IF NOT EXISTS answers (
+    id SERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    question_id INTEGER NOT NULL,
+    correct INTEGER NOT NULL,
+    at BIGINT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS answers_user_question ON answers (user_id, question_id);
+CREATE TABLE IF NOT EXISTS results (
+    id SERIAL PRIMARY KEY,
+    user_id BIGINT NOT NULL,
+    title TEXT NOT NULL,
+    correct INTEGER NOT NULL,
+    total INTEGER NOT NULL,
+    at BIGINT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reports (
+    user_id BIGINT NOT NULL,
+    question_id INTEGER NOT NULL,
+    at BIGINT NOT NULL,
+    PRIMARY KEY (user_id, question_id)
+);
+CREATE TABLE IF NOT EXISTS duels (
+    id SERIAL PRIMARY KEY,
+    a_id BIGINT NOT NULL,
+    b_id BIGINT NOT NULL,
+    a_score INTEGER NOT NULL,
+    b_score INTEGER NOT NULL,
+    winner_id BIGINT,
+    at BIGINT NOT NULL
+);
+"""
 
-# Eski bazaga duel ustunlarini qo'shamiz (yangi bazada ham shu yerda yaratiladi)
-_user_columns = {r["name"] for r in db.execute("PRAGMA table_info(users)")}
-for _name, _ddl in (
-    ("duel_rating", f"REAL NOT NULL DEFAULT {ELO_START}"),
-    ("duel_wins", "INTEGER NOT NULL DEFAULT 0"),
-    ("duel_losses", "INTEGER NOT NULL DEFAULT 0"),
-    ("duel_draws", "INTEGER NOT NULL DEFAULT 0"),
-):
-    if _name not in _user_columns:
-        db.execute(f"ALTER TABLE users ADD COLUMN {_name} {_ddl}")
-db.commit()
+
+class Database:
+    """SQLite va PostgreSQL uchun yagona interfeys."""
+
+    def __init__(self, url: str, sqlite_path: str):
+        self.url = url
+        self.sqlite_path = sqlite_path
+        self.is_pg = bool(url)
+        self._tx = None
+        self.conn = self._connect()
+        self._init_schema()
+
+    def _connect(self):
+        if self.is_pg:
+            import psycopg
+            from psycopg.rows import dict_row
+
+            return psycopg.connect(
+                self.url,
+                autocommit=True,
+                row_factory=dict_row,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=5,
+            )
+        conn = sqlite3.connect(self.sqlite_path)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_schema(self):
+        if self.is_pg:
+            for stmt in SCHEMA_PG.strip().split(";"):
+                if stmt.strip():
+                    self.conn.execute(stmt)
+            return
+        self.conn.executescript(SCHEMA_SQLITE)
+        cols = {r["name"] for r in self.conn.execute("PRAGMA table_info(users)")}
+        for name, ddl in (
+            ("duel_rating", f"REAL NOT NULL DEFAULT {ELO_START}"),
+            ("duel_wins", "INTEGER NOT NULL DEFAULT 0"),
+            ("duel_losses", "INTEGER NOT NULL DEFAULT 0"),
+            ("duel_draws", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in cols:
+                self.conn.execute(f"ALTER TABLE users ADD COLUMN {name} {ddl}")
+        self.conn.commit()
+
+    def _ensure_open(self):
+        if self.is_pg and self.conn.closed:
+            self.conn = self._connect()
+
+    def _sql(self, query: str) -> str:
+        return query.replace("?", "%s") if self.is_pg else query
+
+    def execute(self, query: str, params=()):
+        self._ensure_open()
+        return self.conn.execute(self._sql(query), params)
+
+    def executemany(self, query: str, seq):
+        self._ensure_open()
+        sql = self._sql(query)
+        if self.is_pg:
+            with self.conn.cursor() as cur:
+                cur.executemany(sql, seq)
+            return
+        self.conn.executemany(sql, seq)
+
+    def __enter__(self):
+        self._ensure_open()
+        if self.is_pg:
+            self._tx = self.conn.transaction()
+            self._tx.__enter__()
+        else:
+            self.conn.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        if self.is_pg:
+            tx, self._tx = self._tx, None
+            return tx.__exit__(exc_type, exc_val, exc_tb)
+        return self.conn.__exit__(exc_type, exc_val, exc_tb)
+
+
+db = Database(DATABASE_URL, DB_PATH)
 
 
 def upsert_user(user: User):
@@ -262,7 +396,9 @@ def save_test(title: str, quizzes: list) -> tuple[int, bool]:
     """Testni saqlaydi. Shu nomli eski test bo'lsa, u arxivlanadi. (test_id, almashtirildimi) qaytaradi."""
     with db:
         replaced = db.execute("UPDATE tests SET active = 0 WHERE title = ? AND active = 1", (title,)).rowcount > 0
-        test_id = db.execute("INSERT INTO tests (title, created) VALUES (?, ?)", (title, int(time.time()))).lastrowid
+        test_id = db.execute(
+            "INSERT INTO tests (title, created) VALUES (?, ?) RETURNING id", (title, int(time.time()))
+        ).fetchone()["id"]
         db.executemany(
             "INSERT INTO questions (test_id, question, options, correct, explanation) VALUES (?, ?, ?, ?, ?)",
             [
@@ -292,7 +428,7 @@ def get_test(test_id: int):
     """Faol testni qaytaradi (id, title, n) yoki None."""
     return db.execute(
         "SELECT t.id, t.title, COUNT(q.id) AS n FROM tests t JOIN questions q ON q.test_id = t.id "
-        "WHERE t.id = ? AND t.active = 1 GROUP BY t.id",
+        "WHERE t.id = ? AND t.active = 1 GROUP BY t.id, t.title",
         (test_id,),
     ).fetchone()
 
@@ -300,7 +436,7 @@ def get_test(test_id: int):
 def list_tests() -> list:
     return db.execute(
         "SELECT t.id, t.title, COUNT(q.id) AS n FROM tests t JOIN questions q ON q.test_id = t.id "
-        "WHERE t.active = 1 GROUP BY t.id ORDER BY t.title"
+        "WHERE t.active = 1 GROUP BY t.id, t.title ORDER BY t.title"
     ).fetchall()
 
 
@@ -373,7 +509,7 @@ def rating_rows(since: int) -> list:
         "SELECT u.id, u.name, SUM(a.correct) AS pts, COUNT(*) AS tried "
         "FROM answers a JOIN users u ON u.id = a.user_id "
         "WHERE a.at >= ? AND a.id IN (SELECT MIN(id) FROM answers GROUP BY user_id, question_id) "
-        "GROUP BY u.id HAVING pts > 0 ORDER BY pts DESC, tried ASC, u.name",
+        "GROUP BY u.id, u.name HAVING SUM(a.correct) > 0 ORDER BY pts DESC, tried ASC, u.name",
         (since,),
     ).fetchall()
 
@@ -772,6 +908,11 @@ def shuffled_options(q: dict) -> tuple[list, int]:
     return [options[i] for i in order], order.index(q["correct"])
 
 
+def report_button(question_id: int) -> InlineKeyboardMarkup:
+    """Savol ostidagi shikoyat tugmasi (shaxsiy test va duelda)."""
+    return kb([[("⚠️ Savolda xato bor", f"rp:{question_id}")]])
+
+
 def numbered(question: str, n: int, total: int) -> str:
     """Savol oldiga [3/20] qo'shadi, agar Telegram limitiga sig'sa."""
     prefixed = f"[{n}/{total}] {question}"
@@ -797,6 +938,7 @@ async def run_private(user_id: int, title: str, questions: list):
             explanation=q["explanation"],
             is_anonymous=False,
             open_period=PRIVATE_SECONDS,
+            reply_markup=report_button(q["id"]),
         )
         info = {"kind": "private", "user_id": user_id, "chosen": None, "event": event}
         active_polls[sent.poll.id] = info
@@ -967,6 +1109,7 @@ async def run_duel(a: int, b: int, topic: str, questions: list):
                 explanation=q["explanation"],
                 is_anonymous=False,
                 open_period=DUEL_SECONDS,
+                reply_markup=report_button(q["id"]),
             )
             infos[uid] = {
                 "kind": "duel", "user_id": uid, "chosen": None, "at": None,
@@ -1154,9 +1297,96 @@ async def cmd_rename(message: Message, command: CommandObject):
     await message.answer(f"✏️ «{test['title']}» → «{new_title}»")
 
 
+def export_sqlite_snapshot() -> str:
+    """Barcha jadvallarni vaqtinchalik .db fayliga ko'chirib, yo'lini qaytaradi."""
+    if not db.is_pg:
+        return DB_PATH
+    snap_path = os.path.join(tempfile.gettempdir(), "quiz_backup.db")
+    if os.path.exists(snap_path):
+        os.remove(snap_path)
+    snap = sqlite3.connect(snap_path)
+    snap.executescript(SCHEMA_SQLITE)
+    tables = (
+        ("users", ("id", "name", "username", "status", "joined", "duel_rating", "duel_wins", "duel_losses", "duel_draws")),
+        ("tests", ("id", "title", "active", "created")),
+        ("questions", ("id", "test_id", "question", "options", "correct", "explanation")),
+        ("answers", ("id", "user_id", "question_id", "correct", "at")),
+        ("results", ("id", "user_id", "title", "correct", "total", "at")),
+        ("reports", ("user_id", "question_id", "at")),
+        ("duels", ("id", "a_id", "b_id", "a_score", "b_score", "winner_id", "at")),
+    )
+    with snap:
+        for tbl, cols in tables:
+            col_list = ", ".join(cols)
+            placeholders = ", ".join("?" for _ in cols)
+            rows = db.execute(f"SELECT {col_list} FROM {tbl}").fetchall()
+            if rows:
+                snap.executemany(
+                    f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders})",
+                    [tuple(r[c] for c in cols) for r in rows],
+                )
+    snap.close()
+    return snap_path
+
+
+def restore_from_sqlite(sqlite_file: str) -> str:
+    """Admin yuborgan .db fayldagi ma'lumotlarni joriy bazaga yuklaydi."""
+    src_db = sqlite3.connect(sqlite_file)
+    src_db.row_factory = sqlite3.Row
+    src_cols = {r["name"] for r in src_db.execute("PRAGMA table_info(users)")}
+    with db:
+        for r in src_db.execute("SELECT * FROM users"):
+            db.execute(
+                "INSERT INTO users (id, name, username, status, joined, duel_rating, duel_wins, duel_losses, duel_draws) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET "
+                "name = excluded.name, username = excluded.username, status = excluded.status, "
+                "duel_rating = excluded.duel_rating, duel_wins = excluded.duel_wins, "
+                "duel_losses = excluded.duel_losses, duel_draws = excluded.duel_draws",
+                (
+                    r["id"], r["name"], r["username"], r["status"], r["joined"],
+                    r["duel_rating"] if "duel_rating" in src_cols else ELO_START,
+                    r["duel_wins"] if "duel_wins" in src_cols else 0,
+                    r["duel_losses"] if "duel_losses" in src_cols else 0,
+                    r["duel_draws"] if "duel_draws" in src_cols else 0,
+                ),
+            )
+        for tbl, cols in (
+            ("tests", ("id", "title", "active", "created")),
+            ("questions", ("id", "test_id", "question", "options", "correct", "explanation")),
+            ("answers", ("id", "user_id", "question_id", "correct", "at")),
+            ("results", ("id", "user_id", "title", "correct", "total", "at")),
+            ("duels", ("id", "a_id", "b_id", "a_score", "b_score", "winner_id", "at")),
+        ):
+            col_list = ", ".join(cols)
+            placeholders = ", ".join("?" for _ in cols)
+            rows = src_db.execute(f"SELECT {col_list} FROM {tbl}").fetchall()
+            if rows:
+                db.executemany(
+                    f"INSERT INTO {tbl} ({col_list}) VALUES ({placeholders}) ON CONFLICT(id) DO NOTHING",
+                    [tuple(r[c] for c in cols) for r in rows],
+                )
+        rep_rows = src_db.execute("SELECT user_id, question_id, at FROM reports").fetchall()
+        if rep_rows:
+            db.executemany(
+                "INSERT INTO reports (user_id, question_id, at) VALUES (?, ?, ?) ON CONFLICT(user_id, question_id) DO NOTHING",
+                [(r["user_id"], r["question_id"], r["at"]) for r in rep_rows],
+            )
+        if db.is_pg:
+            for tbl in ("tests", "questions", "answers", "results", "duels"):
+                db.execute(
+                    f"SELECT setval(pg_get_serial_sequence('{tbl}', 'id'), "
+                    f"COALESCE((SELECT MAX(id) FROM {tbl}), 1), (SELECT COUNT(*) > 0 FROM {tbl}))"
+                )
+    tests_n = db.execute("SELECT COUNT(*) AS n FROM tests WHERE active = 1").fetchone()["n"]
+    users_n = db.execute("SELECT COUNT(*) AS n FROM users").fetchone()["n"]
+    src_db.close()
+    return f"✅ Baza tiklandi: {users_n} ta foydalanuvchi, {tests_n} ta faol test."
+
+
 @dp.message(Command("baza"), PRIVATE_ADMIN)
 async def cmd_backup(message: Message):
-    await message.answer_document(FSInputFile(DB_PATH), caption=f"Baza nusxasi — {datetime.now():%d.%m.%Y %H:%M}")
+    path = export_sqlite_snapshot()
+    await message.answer_document(FSInputFile(path), caption=f"Baza nusxasi — {datetime.now():%d.%m.%Y %H:%M}")
 
 
 @dp.callback_query(F.data.regexp(r"^sg:\d+:\d+$"), IS_ADMIN)
@@ -1226,8 +1456,17 @@ async def cmd_stop(message: Message):
 
 @dp.message(F.document, PRIVATE_ADMIN)
 async def handle_file(message: Message):
-    if not message.document.file_name.lower().endswith(".txt"):
-        await message.answer("Faqat .txt fayl qabul qilinadi.")
+    fname = message.document.file_name.lower()
+    if fname.endswith(".db"):
+        file = await bot.download(message.document)
+        tmp_db = os.path.join(tempfile.gettempdir(), "uploaded_quiz.db")
+        with open(tmp_db, "wb") as out:
+            out.write(file.read())
+        summary = restore_from_sqlite(tmp_db)
+        await message.answer(summary)
+        return
+    if not fname.endswith(".txt"):
+        await message.answer("Faqat .txt yoki .db fayl qabul qilinadi.")
         return
     file = await bot.download(message.document)
     await receive_tests(message, file.read().decode("utf-8-sig"), title_from_filename(message.document.file_name))
@@ -1464,6 +1703,39 @@ async def cb_duel_rating(callback: CallbackQuery):
     await callback.message.edit_text(split_message(text)[0], reply_markup=kb([[("⬅️ Duel", "d")]]))
 
 
+@dp.callback_query(F.data.regexp(r"^rp:\d+$"))
+async def cb_report(callback: CallbackQuery):
+    """Foydalanuvchi savolda xato borligini bildiradi — savol to'liq holda adminga yuboriladi."""
+    user = callback.from_user
+    question_id = int(callback.data.split(":")[1])
+    if db.execute("SELECT 1 FROM reports WHERE user_id = ? AND question_id = ?", (user.id, question_id)).fetchone():
+        await callback.answer("Bu savol bo'yicha xabaringiz allaqachon yuborilgan.", show_alert=True)
+        return
+    row = db.execute(
+        "SELECT q.*, t.title FROM questions q JOIN tests t ON t.id = q.test_id WHERE q.id = ?", (question_id,)
+    ).fetchone()
+    with db:
+        db.execute(
+            "INSERT INTO reports (user_id, question_id, at) VALUES (?, ?, ?)", (user.id, question_id, int(time.time()))
+        )
+    total = db.execute("SELECT COUNT(*) AS n FROM reports WHERE question_id = ?", (question_id,)).fetchone()["n"]
+    await callback.answer("Rahmat! Xabaringiz adminga yuborildi.", show_alert=True)
+
+    q = question_from_row(row)
+    lines = [
+        "⚠️ Savolda xato bor degan xabar",
+        f"Kimdan: {user.full_name} (ID {user.id})",
+        f"Test: {row['title']} (ID {row['test_id']})",
+        f"Shu savol bo'yicha xabarlar: {total}",
+        "",
+        q["question"],
+    ]
+    lines += [f"{'✅' if i == q['correct'] else '▫️'} {chr(65 + i)}) {o}" for i, o in enumerate(q["options"])]
+    if q["explanation"]:
+        lines.append(f"Izoh: {q['explanation']}")
+    await bot.send_message(ADMIN_ID, "\n".join(lines))
+
+
 @dp.callback_query(F.data == "err")
 async def cb_mistakes(callback: CallbackQuery):
     if not await callback_gate(callback):
@@ -1542,24 +1814,25 @@ async def on_answer(answer: PollAnswer):
     record_answer(user.id, info["question_id"], ok)
 
 
-async def start_health_server():
-    """Render/Koyeb/Railway kabi hostinglar ilovadan HTTP port kutadi.
-    PORT o'rnatilgan bo'lsa, "/" ga "ok" qaytaradigan kichik server ochiladi (bot polling bilan ishlayveradi)."""
-    port = os.environ.get("PORT")
-    if not port:
-        return
-    from aiohttp import web
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"OK")
 
-    app = web.Application()
-    app.router.add_get("/", lambda request: web.Response(text="ok"))
-    runner = web.AppRunner(app)
-    await runner.setup()
-    await web.TCPSite(runner, "0.0.0.0", int(port)).start()
-    logging.info("Health server: 0.0.0.0:%s", port)
+    def log_message(self, format, *args):
+        return
+
+
+def keep_alive():
+    port = int(os.environ.get("PORT", 8080))
+    server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+    server.serve_forever()
 
 
 async def main():
     logging.basicConfig(level=logging.INFO)
+    threading.Thread(target=keep_alive, daemon=True).start()
     me = await bot.me()
     bot_info["username"] = me.username
     # Ishga tushishda har bir guruhni tekshiramiz: bot guruhda bo'lmasa, shu yerda aniq xato chiqadi
@@ -1576,8 +1849,7 @@ async def main():
                 "Guruh ulandi: %s (%s) — faqat test tashlash. Bot admin emas (holati: %s), a'zolariga dostup berilmaydi",
                 chat.title, gid, member.status,
             )
-    logging.info("Baza: %s, faol testlar: %s", DB_PATH, len(list_tests()))
-    await start_health_server()
+    logging.info("Baza: %s, faol testlar: %s", "PostgreSQL" if db.is_pg else DB_PATH, len(list_tests()))
     # poll_answer yangilanishlari reyting uchun kerak — aniq so'raymiz
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
