@@ -59,16 +59,16 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 UZ_TZ = timezone(timedelta(hours=5))
 
 # Vaqt va son cheklovlari
-QUESTION_SECONDS = 30
+QUESTION_SECONDS = 25
 COUNTDOWN_SECONDS = 10
 GAP_SECONDS = 2
-PRIVATE_SECONDS = 30
+PRIVATE_SECONDS = 25
 PRIVATE_GAP = 2
 PRIVATE_MAX_MISSED = 3
 MISTAKES_BATCH = 20
-EXAM_QUESTIONS = 30
+EXAM_QUESTIONS = 25
 WEAK_BATCH = 20
-GROUP_MIXED_DEFAULT = 30
+GROUP_MIXED_DEFAULT = 25
 
 # Aqlli takrorlash bosqichlari (kunlarda): 1 kun -> 3 kun -> 7 kun
 STAGE_DAYS = (1, 3, 7)
