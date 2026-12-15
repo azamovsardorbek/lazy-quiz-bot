@@ -4,6 +4,7 @@ Telegram Quiz Bot — 3-versiya (Takomillashtirilgan).
 Nimalar qila oladi:
   • Admin yuborgan .txt testni bazaga saqlaydi va guruhga vaqtli quiz (yoki aralash quiz) qilib tashlaydi.
   • Guruhda istalgan ishtirokchi /test, /aralash yoki botdagi «Guruhda yechish» tugmasi bilan test boshlaydi (/stop to'xtatadi).
+  • Guruhda /hamma — bot biladigan barcha a'zolarni belgilab chaqiradi (faqat adminlar).
   • Ruxsati bor foydalanuvchilar shaxsiy xabarda testlarni mustaqil yechadi, 30 talik Imtihon topshiradi.
   • Test yakunida xatolar tahlili ("Xatolarni ko'rish") va zaif mavzular mashqi.
   • Aqlli statistika (kuchli/o'rtacha/zaif mavzular), darajalar (Talaba -> Akademik), yutuqlar va kunlik seriya.
@@ -17,6 +18,7 @@ Baza: DATABASE_URL berilsa PostgreSQL (Neon/Supabase) ishlatiladi, aks holda lok
 """
 
 import asyncio
+import html
 import json
 import logging
 import os
@@ -36,6 +38,11 @@ from aiogram import Bot, Dispatcher, F
 from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError, TelegramRetryAfter
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.types import (
+    BotCommand,
+    BotCommandScopeAllChatAdministrators,
+    BotCommandScopeAllGroupChats,
+    BotCommandScopeAllPrivateChats,
+    BotCommandScopeChat,
     CallbackQuery,
     FSInputFile,
     InlineKeyboardButton,
@@ -61,17 +68,23 @@ DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
 UZ_TZ = timezone(timedelta(hours=5))
 
 # Vaqt va son cheklovlari
-QUESTION_SECONDS = 30
+QUESTION_SECONDS = 25
 COUNTDOWN_SECONDS = 10
 GAP_SECONDS = 2
-PRIVATE_SECONDS = 30
+PRIVATE_SECONDS = 25
 PRIVATE_GAP = 2
 PRIVATE_MAX_MISSED = 3
 MISTAKES_BATCH = 20
 EXAM_QUESTIONS = 30
 WEAK_BATCH = 20
 GROUP_MIXED_DEFAULT = 20
+# Aralash testda oddiy ishtirokchi uchun eng ko'p savol (bitta mavzuda «Hammasi» ham bor)
 GROUP_MAX_USER_QUESTIONS = 30
+
+# /hamma: bitta xabarda nechta odam belgilanadi (ko'pi bo'lsa Telegram hammasiga bildirishnoma bermaydi)
+MENTIONS_PER_MESSAGE = 5
+# Guruhga daqiqasiga 20 tagacha xabar yuborish mumkin
+MENTION_PAUSE = 3
 
 # Avtomatik kunlik xabarlar (Toshkent soati)
 DAILY_REMINDER_HOUR = 9
@@ -86,7 +99,7 @@ STAGE_DAYS = (1, 3, 7)
 
 # Duel sozlamalari
 DUEL_QUESTIONS = 10
-DUEL_SECONDS = 20
+DUEL_SECONDS = 25
 DUEL_GAP = 2
 DUEL_READY_SECONDS = 30
 DUEL_COUNTDOWN = 5
@@ -146,6 +159,10 @@ bot_info: dict = {"username": ""}
 group_titles: dict[int, str] = {}
 # Bot admin bo'lgan guruhlar
 access_group_ids: list[int] = []
+# Hozir /hamma ishlayotgan guruhlar
+tagging: set[int] = set()
+# Bazaga yozib bo'lingan guruh a'zolari: {(chat_id, user_id): ism}
+seen_members: dict[tuple[int, int], str] = {}
 # Oxirgi testdagi xatolar tahlili uchun: {user_id: [dict, ...]}
 last_wrong: dict[int, list] = {}
 # Admin savol tahrirlash/qo'shish holati: {admin_id: dict}
@@ -178,7 +195,8 @@ ADMIN_HELP = (
     "/baza — baza faylining nusxasi\n"
     "/sinov — 09:00 eslatma va 12:00 kun savolini sinab ko'rish\n"
     "/test — guruhda mavzu tanlab test boshlash\n"
-    "/aralash 20 — guruhda 20 ta aralash test boshlash\n\n"
+    "/aralash 20 — guruhda 20 ta aralash test boshlash\n"
+    "/hamma Test boshlanyapti! — guruhda hammani belgilash (guruh adminlari ham ishlata oladi)\n\n"
     "Test qo'shish uchun .txt fayl yuboring.\n\n" + FORMAT_HELP
 )
 
@@ -275,6 +293,12 @@ CREATE TABLE IF NOT EXISTS spaced_reviews (
     due_at INTEGER NOT NULL,
     PRIMARY KEY (user_id, question_id)
 );
+CREATE TABLE IF NOT EXISTS group_members (
+    chat_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
+);
 CREATE TABLE IF NOT EXISTS daily_sent (
     sent_key TEXT PRIMARY KEY,
     question_id INTEGER
@@ -349,6 +373,12 @@ CREATE TABLE IF NOT EXISTS spaced_reviews (
     stage INTEGER NOT NULL DEFAULT 0,
     due_at BIGINT NOT NULL,
     PRIMARY KEY (user_id, question_id)
+);
+CREATE TABLE IF NOT EXISTS group_members (
+    chat_id BIGINT NOT NULL,
+    user_id BIGINT NOT NULL,
+    name TEXT NOT NULL,
+    PRIMARY KEY (chat_id, user_id)
 );
 CREATE TABLE IF NOT EXISTS daily_sent (
     sent_key TEXT PRIMARY KEY,
@@ -1240,6 +1270,7 @@ async def send_group_quizzes(status: Message, chat_id: int, quizzes: list, label
                 "correct": q["correct"],
                 "question_id": q["id"],
                 "scores": scores,
+                "chat_id": chat_id,
             }
             poll_ids.append(sent.poll.id)
             await stop_or_timeout(stop_event, QUESTION_SECONDS + GAP_SECONDS)
@@ -1277,27 +1308,28 @@ async def send_group(status: Message, chat_id: int, test_id: int):
 
 
 def pick_group_questions(test_id: int, count: int) -> tuple[list, str]:
-    """(savollar, sarlavha) qaytaradi. Test o'chirilgan bo'lsa savollar bo'sh bo'ladi."""
-    count = min(count, GROUP_MAX_USER_QUESTIONS)
+    """(savollar, sarlavha) qaytaradi. count = 0 — testning hamma savoli. Test o'chirilgan bo'lsa savollar bo'sh."""
     if test_id == 0:
-        quizzes = load_mixed_questions(count)
+        quizzes = load_mixed_questions(min(count, GROUP_MAX_USER_QUESTIONS))
         return quizzes, f"Aralash ({len(quizzes)} ta)"
     test = get_test(test_id)
     if test is None:
         return [], ""
     quizzes = load_questions(test_id)
     random.shuffle(quizzes)
-    return quizzes[:count], test["title"]
+    return (quizzes[:count] if count else quizzes), test["title"]
 
 
 def group_count_buttons(test_id: int, prefix: str) -> list:
-    """Savollar soni tugmalari: 10/20/30, kichik testda — hammasi."""
+    """Savollar soni tugmalari qatorlari: 10/20/30 va bitta mavzuda «Hammasi»."""
     test = get_test(test_id) if test_id else None
-    available = test["n"] if test else GROUP_MAX_USER_QUESTIONS
-    counts = [n for n in (10, 20, GROUP_MAX_USER_QUESTIONS) if n < available]
-    if available <= GROUP_MAX_USER_QUESTIONS:
-        counts.append(available)
-    return [(f"{n} ta", f"{prefix}:{n}") for n in counts]
+    if test is None:
+        return [[(f"{n} ta", f"{prefix}:{n}") for n in (10, 20, 30)]]
+    counts = [(f"{n} ta", f"{prefix}:{n}") for n in (10, 20, 30) if n < test["n"]]
+    minutes = test["n"] * (QUESTION_SECONDS + GAP_SECONDS) // 60 + 1
+    rows = [counts] if counts else []
+    rows.append([(f"Hammasi ({test['n']} ta, ~{minutes} daqiqa)", f"{prefix}:0")])
+    return rows
 
 
 def group_tests_keyboard(page: int) -> InlineKeyboardMarkup:
@@ -1938,18 +1970,114 @@ async def cmd_group_test(message: Message):
     await message.answer("📚 Guruhda yechish uchun testni tanlang:", reply_markup=group_tests_keyboard(0))
 
 
+async def is_group_admin(message: Message) -> bool:
+    """Bot admini, guruh admini yoki guruh nomidan (anonim) yozgan admin."""
+    if message.sender_chat is not None:
+        return message.sender_chat.id == message.chat.id
+    if message.from_user.id == ADMIN_ID:
+        return True
+    member = await bot.get_chat_member(message.chat.id, message.from_user.id)
+    return member.status in ("creator", "administrator")
+
+
+def remember_member(chat_id: int, user: User):
+    """Guruhda ko'ringan odamni /hamma uchun eslab qoladi. Telegram botga a'zolar ro'yxatini bermaydi."""
+    if user.is_bot or seen_members.get((chat_id, user.id)) == user.full_name:
+        return
+    with db:
+        db.execute(
+            "INSERT INTO group_members (chat_id, user_id, name) VALUES (?, ?, ?) "
+            "ON CONFLICT(chat_id, user_id) DO UPDATE SET name = excluded.name",
+            (chat_id, user.id, user.full_name),
+        )
+    seen_members[(chat_id, user.id)] = user.full_name
+
+
+def forget_member(chat_id: int, user_id: int):
+    seen_members.pop((chat_id, user_id), None)
+    with db:
+        db.execute("DELETE FROM group_members WHERE chat_id = ? AND user_id = ?", (chat_id, user_id))
+
+
+@dp.message.outer_middleware()
+async def track_members(handler, message: Message, data: dict):
+    """Ulangan guruhlarda yozgan, qo'shilgan va chiqqan odamlarni kuzatadi."""
+    if message.chat.id in GROUP_IDS:
+        if message.left_chat_member:
+            forget_member(message.chat.id, message.left_chat_member.id)
+        else:
+            joined = message.new_chat_members or []
+            for user in [*joined, message.from_user]:
+                if user is not None:
+                    remember_member(message.chat.id, user)
+    return await handler(message, data)
+
+
+async def retry_after(call):
+    """`call()` ni bajaradi; Telegram kutishni so'rasa, kutib qayta uradi."""
+    while True:
+        try:
+            return await call()
+        except TelegramRetryAfter as e:
+            await asyncio.sleep(e.retry_after)
+
+
+async def known_members(chat_id: int) -> list[tuple[int, str]]:
+    """Bot biladigan va hozir ham guruhda bo'lgan odamlar: [(id, ism)]."""
+    names = {r["id"]: r["name"] for r in db.execute("SELECT id, name FROM users").fetchall()}
+    rows = db.execute("SELECT user_id, name FROM group_members WHERE chat_id = ?", (chat_id,)).fetchall()
+    names.update({r["user_id"]: r["name"] for r in rows})
+    limit = asyncio.Semaphore(10)
+
+    async def check(user_id: int) -> bool:
+        async with limit:
+            return await retry_after(lambda: is_group_member(chat_id, user_id))
+
+    present = await asyncio.gather(*(check(uid) for uid in names))
+    return [item for item, ok in zip(names.items(), present) if ok]
+
+
+@dp.message(Command("hamma"), GROUP_CHAT)
+async def cmd_tag_all(message: Message, command: CommandObject):
+    """/hamma [matn] — guruhdagi odamlarni belgilab chaqiradi."""
+    chat_id = message.chat.id
+    if message.from_user is None or not can_start_in_group(chat_id, message.from_user.id):
+        return
+    if not await is_group_admin(message):
+        await message.reply("Hammani faqat guruh adminlari belgilay oladi.")
+        return
+    if chat_id in tagging:
+        await message.reply("⏳ Hammani belgilash allaqachon ketmoqda.")
+        return
+    tagging.add(chat_id)
+    try:
+        people = [(uid, name) for uid, name in await known_members(chat_id) if uid != message.from_user.id]
+        if not people:
+            await message.reply("Hozircha hech kimni bilmayman. Guruhda yozgan yoki test yechganlar eslab qolinadi.")
+            return
+        head = html.escape((command.args or "").strip()[:500] or "Test boshlanmoqda, hammani kutamiz!")
+        for i in range(0, len(people), MENTIONS_PER_MESSAGE):
+            if i:
+                await asyncio.sleep(MENTION_PAUSE)
+            links = ", ".join(
+                f'<a href="tg://user?id={uid}">{html.escape(name)}</a>'
+                for uid, name in people[i:i + MENTIONS_PER_MESSAGE]
+            )
+            text = f"📢 {head}\n\n{links}"
+            await retry_after(lambda: bot.send_message(chat_id, text, parse_mode="HTML"))
+    finally:
+        tagging.discard(chat_id)
+
+
 @dp.message(Command("stop"), GROUP_CHAT)
 async def cmd_group_stop(message: Message):
     """Guruh testini boshlagan odam, bot admini yoki guruh admini to'xtatadi."""
     run = group_runs.get(message.chat.id)
     if run is None or message.from_user is None:
         return
-    uid = message.from_user.id
-    if uid not in (run["starter_id"], ADMIN_ID):
-        member = await bot.get_chat_member(message.chat.id, uid)
-        if member.status not in ("creator", "administrator"):
-            await message.reply("Testni faqat boshlagan odam yoki admin to'xtata oladi.")
-            return
+    if message.from_user.id != run["starter_id"] and not await is_group_admin(message):
+        await message.reply("Testni faqat boshlagan odam yoki admin to'xtata oladi.")
+        return
     run["stop_event"].set()
 
 
@@ -1990,7 +2118,7 @@ async def cb_group_test_count(callback: CallbackQuery):
     title = test["title"] if test else "Aralash"
     await callback.message.edit_text(
         f"📚 {title}\n\nNechta savol yechamiz?",
-        reply_markup=kb([group_count_buttons(test_id, f"gs:{test_id}"), [("⬅️ Testlar", "gtl:0")]]),
+        reply_markup=kb(group_count_buttons(test_id, f"gs:{test_id}") + [[("⬅️ Testlar", "gtl:0")]]),
     )
 
 
@@ -2044,10 +2172,9 @@ async def cb_pick_group_count(callback: CallbackQuery):
     await callback.answer()
     await callback.message.edit_text(
         f"👥 {group_titles[GROUP_IDS[int(idx)]]}\n\nNechta savol yuborilsin?",
-        reply_markup=kb([
-            group_count_buttons(int(test_id), f"gps:{test_id}:{idx}"),
-            [("⬅️ Orqaga", f"gp:{test_id}")],
-        ]),
+        reply_markup=kb(
+            group_count_buttons(int(test_id), f"gps:{test_id}:{idx}") + [[("⬅️ Orqaga", f"gp:{test_id}")]]
+        ),
     )
 
 
@@ -3150,6 +3277,7 @@ async def on_answer(answer: PollAnswer):
     s["correct"] += ok
     upsert_user(user)
     record_answer(user.id, info["question_id"], ok)
+    remember_member(info["chat_id"], user)
 
 
 class HealthCheckHandler(BaseHTTPRequestHandler):
@@ -3166,6 +3294,40 @@ def keep_alive():
     port = int(os.environ.get("PORT", 8080))
     server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
     server.serve_forever()
+
+
+GROUP_COMMANDS = [
+    ("test", "Mavzu tanlab test boshlash"),
+    ("aralash", "Aralash test, masalan: /aralash 20"),
+    ("duel", "1vs1 duelga chaqirish"),
+    ("stop", "Testni to'xtatish"),
+]
+PRIVATE_COMMANDS = [("start", "Asosiy menyu"), ("stop", "Testni to'xtatish")]
+ADMIN_COMMANDS = PRIVATE_COMMANDS + [
+    ("azolar", "Ruxsatlar ro'yxati"),
+    ("qosh", "Ruxsat berish: /qosh ID"),
+    ("chiqar", "Bloklash: /chiqar ID"),
+    ("nom", "Testni qayta nomlash: /nom ID Yangi nom"),
+    ("hisobot", "7 kunlik faollik"),
+    ("sinov", "Kunlik xabarlar namunasi"),
+    ("baza", "Baza nusxasi"),
+    ("id", "Chat ID"),
+]
+
+
+async def register_commands():
+    """Yozish maydonidagi «/» menyusi: guruh, guruh admini, shaxsiy chat va bot admini uchun alohida."""
+    for commands, scope in (
+        (GROUP_COMMANDS, BotCommandScopeAllGroupChats()),
+        (GROUP_COMMANDS + [("hamma", "Hammani belgilab chaqirish")], BotCommandScopeAllChatAdministrators()),
+        (PRIVATE_COMMANDS, BotCommandScopeAllPrivateChats()),
+        (ADMIN_COMMANDS, BotCommandScopeChat(chat_id=ADMIN_ID)),
+    ):
+        try:
+            await bot.set_my_commands([BotCommand(command=c, description=d) for c, d in commands], scope=scope)
+        except Exception:
+            # Menyu chiqmasa ham bot ishlashi kerak
+            logging.exception("Buyruqlar menyusi o'rnatilmadi (%s)", scope.type)
 
 
 async def main():
@@ -3188,6 +3350,7 @@ async def main():
             )
     # Guruhlar aniqlangandan keyin boshlanadi: a'zolarning ruxsati shu ro'yxat bo'yicha tekshiriladi
     spawn(daily_loop())
+    await register_commands()
     logging.info("Baza: %s, faol testlar: %s", "PostgreSQL" if db.is_pg else DB_PATH, len(list_tests()))
     await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
 
